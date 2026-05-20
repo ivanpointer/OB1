@@ -7,6 +7,7 @@ Database table extensions and metadata schemas for your Supabase database. Drop 
 | Schema | What It Does |
 | ------ | ------------ |
 | [Agent Memory](agent-memory/) | Sidecar tables that turn existing `thoughts` into governed, provenance-labeled operational memory for agent workflows |
+| [Project-Scoped Thoughts](project-scoped-thoughts/) | Adds first-class projects, project-local recall, global fallback, and project-scoped dedupe to the core `thoughts` table |
 
 > **Looking for CRM?** See [`extensions/professional-crm`](../extensions/professional-crm/) — it includes schema + a full MCP server.
 

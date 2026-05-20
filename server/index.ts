@@ -18,6 +18,7 @@ type ThoughtMatch = {
   id: string;
   content: string;
   metadata: Record<string, unknown>;
+  project_id?: string | null;
   similarity: number;
   created_at: string;
 };
@@ -26,12 +27,44 @@ type ThoughtRecord = {
   id: string;
   content: string;
   metadata: Record<string, unknown>;
+  project_id?: string | null;
   created_at: string;
   updated_at?: string | null;
 };
 
+type ProjectRecord = {
+  id: string;
+  name: string;
+  description?: string | null;
+  source_repo_url?: string | null;
+  source_repo_host?: string | null;
+  source_repo_owner?: string | null;
+  source_repo_name?: string | null;
+  default_branch?: string | null;
+  metadata?: Record<string, unknown> | null;
+  created_at?: string;
+  updated_at?: string | null;
+};
+
+type SearchScope = "project" | "global" | "project_then_global";
+
 const CITATION_BASE_URL =
   Deno.env.get("OPEN_BRAIN_CITATION_BASE_URL") || "https://openbrain.local/thoughts";
+const DEFAULT_PROJECT_ID = normalizeProjectId(Deno.env.get("OPEN_BRAIN_DEFAULT_PROJECT_ID") || "general");
+
+function normalizeProjectId(projectId?: string | null): string {
+  const normalized = (projectId || "").trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  return normalized || "general";
+}
+
+function normalizeSearchScope(scope?: string | null): SearchScope {
+  if (scope === "global" || scope === "project" || scope === "project_then_global") return scope;
+  return "project_then_global";
+}
+
+function projectLabel(projectId?: string | null): string {
+  return projectId || "general";
+}
 
 function thoughtTitle(content: string, createdAt?: string): string {
   const firstLine = content.replace(/\s+/g, " ").trim().slice(0, 80);
@@ -41,6 +74,43 @@ function thoughtTitle(content: string, createdAt?: string): string {
 
 function thoughtUrl(id: string): string {
   return `${CITATION_BASE_URL.replace(/\/$/, "")}/${id}`;
+}
+
+async function matchThoughts(
+  query: string,
+  {
+    limit = 10,
+    threshold = 0.5,
+    projectId = DEFAULT_PROJECT_ID,
+    scope = "project_then_global",
+  }: { limit?: number; threshold?: number; projectId?: string; scope?: SearchScope } = {}
+): Promise<{ rows: ThoughtMatch[]; searchedScope: SearchScope }> {
+  const qEmb = await getEmbedding(query);
+  const normalizedProjectId = normalizeProjectId(projectId);
+
+  const run = async (searchScope: "project" | "global") => {
+    const { data, error } = await supabase.rpc("match_thoughts", {
+      query_embedding: qEmb,
+      match_threshold: threshold,
+      match_count: limit,
+      filter: {},
+      p_project_id: normalizedProjectId,
+      p_search_scope: searchScope,
+    });
+    if (error) throw new Error(error.message);
+    return ((data || []) as ThoughtMatch[]);
+  };
+
+  if (scope === "global") {
+    return { rows: await run("global"), searchedScope: "global" };
+  }
+
+  const projectRows = await run("project");
+  if (scope === "project" || projectRows.length > 0) {
+    return { rows: projectRows, searchedScope: "project" };
+  }
+
+  return { rows: await run("global"), searchedScope: "global" };
 }
 
 async function getEmbedding(text: string): Promise<number[]> {
@@ -116,33 +186,28 @@ server.registerTool(
     },
     inputSchema: {
       query: z.string().describe("The search query to run against Open Brain thoughts"),
+      project_id: z.string().optional().describe("Project scope to search. Defaults to the configured default project, usually general."),
+      scope: z.enum(["project", "global", "project_then_global"]).optional().describe("Search only the project, all projects, or project first with global fallback."),
     },
   },
-  async ({ query }) => {
+  async ({ query, project_id, scope }) => {
     try {
-      const qEmb = await getEmbedding(query);
-      const { data, error } = await supabase.rpc("match_thoughts", {
-        query_embedding: qEmb,
-        match_threshold: 0.5,
-        match_count: 10,
-        filter: {},
+      const { rows, searchedScope } = await matchThoughts(query, {
+        threshold: 0.5,
+        limit: 10,
+        projectId: project_id,
+        scope: normalizeSearchScope(scope),
       });
 
-      if (error) {
-        return {
-          content: [{ type: "text" as const, text: `Search error: ${error.message}` }],
-          isError: true,
-        };
-      }
-
-      const results = ((data || []) as ThoughtMatch[]).map((t) => ({
+      const results = rows.map((t) => ({
         id: t.id,
         title: thoughtTitle(t.content, t.created_at),
         url: thoughtUrl(t.id),
+        project_id: projectLabel(t.project_id),
       }));
 
       return {
-        content: [{ type: "text" as const, text: JSON.stringify({ results }) }],
+        content: [{ type: "text" as const, text: JSON.stringify({ results, scope: searchedScope }) }],
       };
     } catch (err: unknown) {
       return {
@@ -170,7 +235,7 @@ server.registerTool(
     try {
       const { data, error } = await supabase
         .from("thoughts")
-        .select("id, content, metadata, created_at, updated_at")
+        .select("id, content, metadata, project_id, created_at, updated_at")
         .eq("id", id)
         .single();
 
@@ -189,6 +254,7 @@ server.registerTool(
         url: thoughtUrl(thought.id),
         metadata: {
           ...thought.metadata,
+          project_id: projectLabel(thought.project_id),
           created_at: thought.created_at,
           updated_at: thought.updated_at,
         },
@@ -220,32 +286,26 @@ server.registerTool(
       query: z.string().describe("What to search for"),
       limit: z.number().optional().default(10),
       threshold: z.number().optional().default(0.5),
+      project_id: z.string().optional().describe("Project scope to search. Defaults to the configured default project, usually general."),
+      scope: z.enum(["project", "global", "project_then_global"]).optional().default("project_then_global").describe("Search only the project, all projects, or project first with global fallback."),
     },
   },
-  async ({ query, limit, threshold }) => {
+  async ({ query, limit, threshold, project_id, scope }) => {
     try {
-      const qEmb = await getEmbedding(query);
-      const { data, error } = await supabase.rpc("match_thoughts", {
-        query_embedding: qEmb,
-        match_threshold: threshold,
-        match_count: limit,
-        filter: {},
+      const { rows, searchedScope } = await matchThoughts(query, {
+        threshold,
+        limit,
+        projectId: project_id,
+        scope: normalizeSearchScope(scope),
       });
 
-      if (error) {
-        return {
-          content: [{ type: "text" as const, text: `Search error: ${error.message}` }],
-          isError: true,
-        };
-      }
-
-      if (!data || data.length === 0) {
+      if (!rows.length) {
         return {
           content: [{ type: "text" as const, text: `No thoughts found matching "${query}".` }],
         };
       }
 
-      const results = data.map(
+      const results = rows.map(
         (
           t: ThoughtMatch,
           i: number
@@ -253,6 +313,7 @@ server.registerTool(
           const m = t.metadata || {};
           const parts = [
             `--- Result ${i + 1} (${(t.similarity * 100).toFixed(1)}% match) ---`,
+            `Project: ${projectLabel(t.project_id)}`,
             `Captured: ${new Date(t.created_at).toLocaleDateString()}`,
             `Type: ${m.type || "unknown"}`,
           ];
@@ -271,7 +332,7 @@ server.registerTool(
         content: [
           {
             type: "text" as const,
-            text: `Found ${data.length} thought(s):\n\n${results.join("\n\n")}`,
+            text: `Found ${rows.length} thought(s) in ${searchedScope} scope:\n\n${results.join("\n\n")}`,
           },
         ],
       };
@@ -300,16 +361,19 @@ server.registerTool(
       topic: z.string().optional().describe("Filter by topic tag"),
       person: z.string().optional().describe("Filter by person mentioned"),
       days: z.number().optional().describe("Only thoughts from the last N days"),
+      project_id: z.string().optional().describe("Project scope to list. Use all_projects=true to list across projects."),
+      all_projects: z.boolean().optional().default(false).describe("When true, list thoughts across every project."),
     },
   },
-  async ({ limit, type, topic, person, days }) => {
+  async ({ limit, type, topic, person, days, project_id, all_projects }) => {
     try {
       let q = supabase
         .from("thoughts")
-        .select("content, metadata, created_at")
+        .select("id, content, metadata, project_id, created_at")
         .order("created_at", { ascending: false })
         .limit(limit);
 
+      if (!all_projects) q = q.eq("project_id", normalizeProjectId(project_id || DEFAULT_PROJECT_ID));
       if (type) q = q.contains("metadata", { type });
       if (topic) q = q.contains("metadata", { topics: [topic] });
       if (person) q = q.contains("metadata", { people: [person] });
@@ -334,12 +398,12 @@ server.registerTool(
 
       const results = data.map(
         (
-          t: { content: string; metadata: Record<string, unknown>; created_at: string },
+          t: { id?: string; content: string; metadata: Record<string, unknown>; project_id?: string | null; created_at: string },
           i: number
         ) => {
           const m = t.metadata || {};
           const tags = Array.isArray(m.topics) ? (m.topics as string[]).join(", ") : "";
-          return `${i + 1}. [${new Date(t.created_at).toLocaleDateString()}] (${m.type || "??"}${tags ? " - " + tags : ""})\n   ${t.content}`;
+          return `${i + 1}. [${new Date(t.created_at).toLocaleDateString()}] [${projectLabel(t.project_id)}] (${m.type || "??"}${tags ? " - " + tags : ""})${t.id ? `\n   ID: ${t.id}` : ""}\n   ${t.content}`;
         }
       );
 
@@ -369,25 +433,40 @@ server.registerTool(
     annotations: {
       readOnlyHint: true,
     },
-    inputSchema: {},
+    inputSchema: {
+      project_id: z.string().optional().describe("Project scope for stats. Defaults to the configured default project, usually general."),
+      all_projects: z.boolean().optional().default(false).describe("When true, summarize thoughts across every project."),
+    },
   },
-  async () => {
+  async ({ project_id, all_projects }) => {
     try {
-      const { count } = await supabase
+      let countQuery = supabase
         .from("thoughts")
         .select("*", { count: "exact", head: true });
-
-      const { data } = await supabase
+      let dataQuery = supabase
         .from("thoughts")
-        .select("metadata, created_at")
+        .select("metadata, project_id, created_at")
         .order("created_at", { ascending: false });
+
+      if (!all_projects) {
+        const normalizedProjectId = normalizeProjectId(project_id || DEFAULT_PROJECT_ID);
+        countQuery = countQuery.eq("project_id", normalizedProjectId);
+        dataQuery = dataQuery.eq("project_id", normalizedProjectId);
+      }
+
+      const { count } = await countQuery;
+
+      const { data } = await dataQuery;
 
       const types: Record<string, number> = {};
       const topics: Record<string, number> = {};
       const people: Record<string, number> = {};
+      const projects: Record<string, number> = {};
 
       for (const r of data || []) {
-        const m = (r.metadata || {}) as Record<string, unknown>;
+        const row = r as { metadata?: Record<string, unknown> | null; project_id?: string | null };
+        const m = (row.metadata || {}) as Record<string, unknown>;
+        projects[projectLabel(row.project_id)] = (projects[projectLabel(row.project_id)] || 0) + 1;
         if (m.type) types[m.type as string] = (types[m.type as string] || 0) + 1;
         if (Array.isArray(m.topics))
           for (const t of m.topics) topics[t as string] = (topics[t as string] || 0) + 1;
@@ -402,6 +481,7 @@ server.registerTool(
 
       const lines: string[] = [
         `Total thoughts: ${count}`,
+        `Scope: ${all_projects ? "all projects" : projectLabel(project_id || DEFAULT_PROJECT_ID)}`,
         `Date range: ${
           data?.length
             ? new Date(data[data.length - 1].created_at).toLocaleDateString() +
@@ -417,6 +497,11 @@ server.registerTool(
       if (Object.keys(topics).length) {
         lines.push("", "Top topics:");
         for (const [k, v] of sort(topics)) lines.push(`  ${k}: ${v}`);
+      }
+
+      if (all_projects && Object.keys(projects).length) {
+        lines.push("", "Projects:");
+        for (const [k, v] of sort(projects)) lines.push(`  ${k}: ${v}`);
       }
 
       if (Object.keys(people).length) {
@@ -449,10 +534,12 @@ server.registerTool(
     },
     inputSchema: {
       content: z.string().describe("The thought to capture — a clear, standalone statement that will make sense when retrieved later by any AI"),
+      project_id: z.string().optional().describe("Project this thought belongs to. Defaults to the configured default project, usually general."),
     },
   },
-  async ({ content }) => {
+  async ({ content, project_id }) => {
     try {
+      const normalizedProjectId = normalizeProjectId(project_id || DEFAULT_PROJECT_ID);
       const [embedding, metadata] = await Promise.all([
         getEmbedding(content),
         extractMetadata(content),
@@ -460,7 +547,8 @@ server.registerTool(
 
       const { data: upsertResult, error: upsertError } = await supabase.rpc("upsert_thought", {
         p_content: content,
-        p_payload: { metadata: { ...metadata, source: "mcp" } },
+        p_payload: { metadata: { ...metadata, source: "mcp", project_id: normalizedProjectId } },
+        p_project_id: normalizedProjectId,
       });
 
       if (upsertError) {
@@ -484,7 +572,7 @@ server.registerTool(
       }
 
       const meta = metadata as Record<string, unknown>;
-      let confirmation = `Captured as ${meta.type || "thought"}`;
+      let confirmation = `Captured as ${meta.type || "thought"} in ${normalizedProjectId}`;
       if (Array.isArray(meta.topics) && meta.topics.length)
         confirmation += ` — ${(meta.topics as string[]).join(", ")}`;
       if (Array.isArray(meta.people) && meta.people.length)
@@ -500,6 +588,209 @@ server.registerTool(
         content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }],
         isError: true,
       };
+    }
+  }
+);
+
+server.registerTool(
+  "list_projects",
+  {
+    title: "List Projects",
+    description:
+      "List Open Brain projects. Use this before capture or search when you need to choose a project-specific memory scope.",
+    annotations: {
+      readOnlyHint: true,
+    },
+    inputSchema: {
+      limit: z.number().optional().default(50),
+    },
+  },
+  async ({ limit }) => {
+    try {
+      const { data, error } = await supabase
+        .from("projects")
+        .select("id, name, description, source_repo_url, source_repo_host, source_repo_owner, source_repo_name, default_branch, metadata, created_at, updated_at")
+        .order("id", { ascending: true })
+        .limit(limit);
+      if (error) {
+        return { content: [{ type: "text" as const, text: `Project list error: ${error.message}` }], isError: true };
+      }
+      return { content: [{ type: "text" as const, text: JSON.stringify({ projects: data || [] }) }] };
+    } catch (err: unknown) {
+      return { content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }], isError: true };
+    }
+  }
+);
+
+server.registerTool(
+  "search_projects",
+  {
+    title: "Search Projects",
+    description:
+      "Search project names, descriptions, and source repo metadata to pick the right Open Brain project scope.",
+    annotations: {
+      readOnlyHint: true,
+    },
+    inputSchema: {
+      query: z.string().describe("Project name, description text, repo URL, owner, or repo name to match."),
+      limit: z.number().optional().default(10),
+    },
+  },
+  async ({ query, limit }) => {
+    try {
+      const term = `%${query.trim()}%`;
+      const { data, error } = await supabase
+        .from("projects")
+        .select("id, name, description, source_repo_url, source_repo_host, source_repo_owner, source_repo_name, default_branch, metadata, created_at, updated_at")
+        .or(`id.ilike.${term},name.ilike.${term},description.ilike.${term},source_repo_url.ilike.${term},source_repo_owner.ilike.${term},source_repo_name.ilike.${term}`)
+        .order("id", { ascending: true })
+        .limit(limit);
+      if (error) {
+        return { content: [{ type: "text" as const, text: `Project search error: ${error.message}` }], isError: true };
+      }
+      return { content: [{ type: "text" as const, text: JSON.stringify({ projects: data || [] }) }] };
+    } catch (err: unknown) {
+      return { content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }], isError: true };
+    }
+  }
+);
+
+server.registerTool(
+  "upsert_project",
+  {
+    title: "Upsert Project",
+    description:
+      "Create or update an Open Brain project scope, including optional repository metadata agents can use for future scope resolution.",
+    annotations: {
+      readOnlyHint: false,
+      openWorldHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+    },
+    inputSchema: {
+      id: z.string().describe("Stable project id, for example general, open-brain, or client-acme."),
+      name: z.string().optional().describe("Human-readable project name. Defaults to the id."),
+      description: z.string().optional(),
+      source_repo_url: z.string().optional(),
+      source_repo_host: z.string().optional(),
+      source_repo_owner: z.string().optional(),
+      source_repo_name: z.string().optional(),
+      default_branch: z.string().optional(),
+      metadata: z.record(z.string(), z.unknown()).optional(),
+    },
+  },
+  async ({ id, name, description, source_repo_url, source_repo_host, source_repo_owner, source_repo_name, default_branch, metadata }) => {
+    try {
+      const normalizedId = normalizeProjectId(id);
+      const payload: ProjectRecord = {
+        id: normalizedId,
+        name: name?.trim() || normalizedId,
+        description: description || null,
+        source_repo_url: source_repo_url || null,
+        source_repo_host: source_repo_host || null,
+        source_repo_owner: source_repo_owner || null,
+        source_repo_name: source_repo_name || null,
+        default_branch: default_branch || null,
+        metadata: metadata || {},
+      };
+      const { data, error } = await supabase.from("projects").upsert(payload, { onConflict: "id" }).select("*").single();
+      if (error) {
+        return { content: [{ type: "text" as const, text: `Project upsert error: ${error.message}` }], isError: true };
+      }
+      return { content: [{ type: "text" as const, text: JSON.stringify(data) }] };
+    } catch (err: unknown) {
+      return { content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }], isError: true };
+    }
+  }
+);
+
+server.registerTool(
+  "move_thought_to_project",
+  {
+    title: "Move Thought To Project",
+    description:
+      "Move one existing thought into a project after reviewing it. Useful for reorganizing migrated or legacy thoughts from the general project.",
+    annotations: {
+      readOnlyHint: false,
+      openWorldHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+    },
+    inputSchema: {
+      thought_id: z.string().describe("Thought id to move."),
+      project_id: z.string().describe("Destination project id."),
+      project_name: z.string().optional().describe("Optional name to create the project if it does not exist."),
+    },
+  },
+  async ({ thought_id, project_id, project_name }) => {
+    try {
+      const normalizedProjectId = normalizeProjectId(project_id);
+      await supabase.from("projects").upsert({
+        id: normalizedProjectId,
+        name: project_name?.trim() || normalizedProjectId,
+      }, { onConflict: "id" });
+
+      const { data, error } = await supabase
+        .from("thoughts")
+        .update({
+          project_id: normalizedProjectId,
+        })
+        .eq("id", thought_id)
+        .select("id, project_id")
+        .single();
+
+      if (error) {
+        return { content: [{ type: "text" as const, text: `Move error: ${error.message}` }], isError: true };
+      }
+
+      return { content: [{ type: "text" as const, text: `Moved thought ${data.id} to project ${data.project_id}.` }] };
+    } catch (err: unknown) {
+      return { content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }], isError: true };
+    }
+  }
+);
+
+server.registerTool(
+  "move_thoughts_to_project",
+  {
+    title: "Move Thoughts To Project",
+    description:
+      "Move several reviewed thoughts into a project. Use this after listing or searching legacy general thoughts and deciding they belong together.",
+    annotations: {
+      readOnlyHint: false,
+      openWorldHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+    },
+    inputSchema: {
+      thought_ids: z.array(z.string()).min(1).describe("Thought ids to move."),
+      project_id: z.string().describe("Destination project id."),
+      project_name: z.string().optional().describe("Optional name to create the project if it does not exist."),
+    },
+  },
+  async ({ thought_ids, project_id, project_name }) => {
+    try {
+      const normalizedProjectId = normalizeProjectId(project_id);
+      await supabase.from("projects").upsert({
+        id: normalizedProjectId,
+        name: project_name?.trim() || normalizedProjectId,
+      }, { onConflict: "id" });
+
+      const { data, error } = await supabase
+        .from("thoughts")
+        .update({
+          project_id: normalizedProjectId,
+        })
+        .in("id", thought_ids)
+        .select("id");
+
+      if (error) {
+        return { content: [{ type: "text" as const, text: `Bulk move error: ${error.message}` }], isError: true };
+      }
+
+      return { content: [{ type: "text" as const, text: `Moved ${(data || []).length} thought(s) to project ${normalizedProjectId}.` }] };
+    } catch (err: unknown) {
+      return { content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }], isError: true };
     }
   }
 );

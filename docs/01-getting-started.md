@@ -63,12 +63,35 @@ In the left sidebar: **SQL Editor → New query** → paste and Run:
 <summary>📋 <strong>SQL: Thoughts table + indexes</strong> (click to expand)</summary>
 
 ```sql
+-- Create the projects table. Every thought belongs to a project.
+create table projects (
+  id text primary key,
+  name text not null,
+  description text,
+  source_repo_url text,
+  source_repo_host text,
+  source_repo_owner text,
+  source_repo_name text,
+  default_branch text,
+  metadata jsonb default '{}'::jsonb,
+  created_at timestamptz default now(),
+  updated_at timestamptz default now()
+);
+
+insert into projects (id, name, description)
+values (
+  'general',
+  'General',
+  'Cross-project personal knowledge, preferences, reusable facts, and non-project-specific context.'
+);
+
 -- Create the thoughts table
 create table thoughts (
   id uuid default gen_random_uuid() primary key,
   content text not null,
   embedding vector(1536),
   metadata jsonb default '{}'::jsonb,
+  project_id text not null default 'general' references projects(id),
   created_at timestamptz default now(),
   updated_at timestamptz default now()
 );
@@ -79,6 +102,12 @@ create index on thoughts
 
 -- Index for filtering by metadata fields
 create index on thoughts using gin (metadata);
+
+-- Index for project-scoped recent lists
+create index on thoughts (project_id, created_at desc);
+
+-- Index for project resolution from repo metadata
+create index on projects (source_repo_host, source_repo_owner, source_repo_name);
 
 -- Index for date range queries
 create index on thoughts (created_at desc);
@@ -94,6 +123,11 @@ $$ language plpgsql;
 
 create trigger thoughts_updated_at
   before update on thoughts
+  for each row
+  execute function update_updated_at();
+
+create trigger projects_updated_at
+  before update on projects
   for each row
   execute function update_updated_at();
 ```
@@ -112,12 +146,15 @@ create or replace function match_thoughts(
   query_embedding vector(1536),
   match_threshold float default 0.7,
   match_count int default 10,
-  filter jsonb default '{}'::jsonb
+  filter jsonb default '{}'::jsonb,
+  p_project_id text default 'general',
+  p_search_scope text default 'project'
 )
 returns table (
   id uuid,
   content text,
   metadata jsonb,
+  project_id text,
   similarity float,
   created_at timestamptz
 )
@@ -129,11 +166,16 @@ begin
     t.id,
     t.content,
     t.metadata,
+    t.project_id,
     1 - (t.embedding <=> query_embedding) as similarity,
     t.created_at
   from thoughts t
   where 1 - (t.embedding <=> query_embedding) > match_threshold
     and (filter = '{}'::jsonb or t.metadata @> filter)
+    and (
+      p_search_scope = 'global'
+      or t.project_id = coalesce(nullif(p_project_id, ''), 'general')
+    )
   order by t.embedding <=> query_embedding
   limit match_count;
 end;
@@ -170,6 +212,9 @@ New query → paste and Run:
 ```sql
 -- Allow the service_role to read and write thoughts
 grant select, insert, update, delete on table public.thoughts to service_role;
+
+-- Allow the service_role to read and write projects
+grant select, insert, update, delete on table public.projects to service_role;
 ```
 
 </details>
@@ -188,32 +233,48 @@ New query → paste and Run:
 -- Add fingerprint column for deduplication
 ALTER TABLE thoughts ADD COLUMN content_fingerprint TEXT;
 
--- Unique index so duplicate content is detected
-CREATE UNIQUE INDEX idx_thoughts_fingerprint
-  ON thoughts (content_fingerprint)
+-- Unique index so duplicate content is detected inside each project
+CREATE UNIQUE INDEX idx_thoughts_project_fingerprint
+  ON thoughts (project_id, content_fingerprint)
   WHERE content_fingerprint IS NOT NULL;
 
 -- Upsert function: inserts new thoughts, merges metadata on duplicates
-CREATE OR REPLACE FUNCTION upsert_thought(p_content TEXT, p_payload JSONB DEFAULT '{}')
+CREATE OR REPLACE FUNCTION upsert_thought(
+  p_content TEXT,
+  p_payload JSONB DEFAULT '{}',
+  p_project_id TEXT DEFAULT 'general'
+)
 RETURNS JSONB AS $$
 DECLARE
   v_fingerprint TEXT;
   v_result JSONB;
   v_id UUID;
+  v_project_id TEXT;
 BEGIN
+  v_project_id := COALESCE(NULLIF(p_project_id, ''), NULLIF(p_payload->>'project_id', ''), NULLIF(p_payload->'metadata'->>'project_id', ''), 'general');
+
+  INSERT INTO projects (id, name)
+  VALUES (v_project_id, v_project_id)
+  ON CONFLICT (id) DO NOTHING;
+
   v_fingerprint := encode(sha256(convert_to(
     lower(trim(regexp_replace(p_content, '\s+', ' ', 'g'))),
     'UTF8'
   )), 'hex');
 
-  INSERT INTO thoughts (content, content_fingerprint, metadata)
-  VALUES (p_content, v_fingerprint, COALESCE(p_payload->'metadata', '{}'::jsonb))
-  ON CONFLICT (content_fingerprint) WHERE content_fingerprint IS NOT NULL DO UPDATE
+  INSERT INTO thoughts (content, content_fingerprint, metadata, project_id)
+  VALUES (
+    p_content,
+    v_fingerprint,
+    COALESCE(p_payload->'metadata', '{}'::jsonb) || jsonb_build_object('project_id', v_project_id),
+    v_project_id
+  )
+  ON CONFLICT (project_id, content_fingerprint) WHERE content_fingerprint IS NOT NULL DO UPDATE
   SET updated_at = now(),
       metadata = thoughts.metadata || COALESCE(EXCLUDED.metadata, '{}'::jsonb)
   RETURNING id INTO v_id;
 
-  v_result := jsonb_build_object('id', v_id, 'fingerprint', v_fingerprint);
+  v_result := jsonb_build_object('id', v_id, 'fingerprint', v_fingerprint, 'project_id', v_project_id);
   RETURN v_result;
 END;
 $$ LANGUAGE plpgsql;
@@ -221,11 +282,14 @@ $$ LANGUAGE plpgsql;
 
 </details>
 
-> This prevents duplicate thoughts from cluttering your database. When you capture the same thought twice, it merges the metadata instead of creating a second row.
+> This prevents duplicate thoughts from cluttering a project. The same content can exist in two projects without merging those contexts together.
 
 ![2.7](https://img.shields.io/badge/2.7-Verify-555?style=for-the-badge&labelColor=F4511E)
 
-✅ **Done when:** Table Editor shows the `thoughts` table with columns: id, content, embedding, metadata, content_fingerprint, created_at, updated_at. Database → Functions shows `match_thoughts` and `upsert_thought`.
+✅ **Done when:** Table Editor shows the `projects` table and the `thoughts` table with columns: id, content, embedding, metadata, project_id, content_fingerprint, created_at, updated_at. Database → Functions shows `match_thoughts` and `upsert_thought`.
+
+> [!TIP]
+> Already have an Open Brain deployment? Run the migration in [`schemas/project-scoped-thoughts/schema.sql`](../schemas/project-scoped-thoughts/schema.sql) instead of recreating tables. It assigns existing thoughts to `general`, then the MCP tools let agents review and move thoughts into project-specific scopes over time.
 
 ---
 
@@ -298,7 +362,7 @@ Copy the output — it'll look something like `a3f8b2c1d4e5...` (64 characters).
 
 ![Step 6](https://img.shields.io/badge/Step_6-Deploy_the_MCP_Server-1E88E5?style=for-the-badge)
 
-One Edge Function. Four core MCP tools: semantic search, browse recent thoughts, stats, and capture. It also exposes read-only `search` and `fetch` aliases for ChatGPT compatibility. Full-MCP-capable AI clients can read and write to your brain; restricted ChatGPT sessions can still use the standard read-only search/fetch path.
+One Edge Function. Core MCP tools cover semantic search, recent thoughts, stats, capture, project management, and project reassignment. It also exposes read-only `search` and `fetch` aliases for ChatGPT compatibility. Full-MCP-capable AI clients can read and write to your brain; restricted ChatGPT sessions can still use the standard read-only search/fetch path.
 
 > [!WARNING]
 > **Tried this before and starting over?** If you have a `supabase/` folder in your home directory from a previous attempt, delete it first — it will silently hijack your setup. Run `rm -rf ~/supabase` (Mac/Linux) or `Remove-Item -Recurse ~\supabase` (Windows) to clean it out.
@@ -819,7 +883,7 @@ Every MCP client handles remote servers slightly differently. The server accepts
 
 </details>
 
-✅ **Done when:** You can start a conversation in your AI client and it has access to Open Brain tools (`search_thoughts`, `list_thoughts`, `thought_stats`, `capture_thought`). ChatGPT may also show `search` and `fetch` compatibility tools.
+✅ **Done when:** You can start a conversation in your AI client and it has access to Open Brain tools (`search_thoughts`, `list_thoughts`, `thought_stats`, `capture_thought`, `list_projects`, `search_projects`, `upsert_project`). ChatGPT may also show `search` and `fetch` compatibility tools.
 
 ---
 

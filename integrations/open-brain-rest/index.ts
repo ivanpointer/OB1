@@ -19,12 +19,13 @@ const corsHeaders = {
 };
 
 const thoughtSelect =
-  "id, content, metadata, created_at, updated_at, type, source_type, importance, quality_score, sensitivity_tier, status, status_updated_at";
+  "id, content, metadata, project_id, created_at, updated_at, type, source_type, importance, quality_score, sensitivity_tier, status, status_updated_at";
 
 type DbThought = {
   id: string;
   content: string;
   metadata: Record<string, unknown> | null;
+  project_id?: string | null;
   created_at: string;
   updated_at?: string | null;
   type?: string | null;
@@ -46,6 +47,7 @@ type NormalizedThought = {
   quality_score: number;
   sensitivity_tier: string;
   metadata: Record<string, unknown>;
+  project_id: string;
   created_at: string;
   updated_at: string;
   status: string | null;
@@ -55,6 +57,7 @@ type NormalizedThought = {
 const captureSchema = z.object({
   content: z.string().min(1),
   metadata: z.record(z.string(), z.unknown()).optional(),
+  project_id: z.string().optional(),
   type: z.string().optional(),
   source_type: z.string().optional(),
   importance: z.number().min(0).max(100).optional(),
@@ -80,6 +83,8 @@ const searchSchema = z.object({
   page: z.number().int().min(1).default(1),
   threshold: z.number().min(0).max(1).default(0.35),
   exclude_restricted: z.boolean().default(true),
+  project_id: z.string().optional(),
+  scope: z.enum(["project", "global", "project_then_global"]).default("project_then_global"),
 });
 
 const reflectionSchema = z.object({
@@ -108,6 +113,11 @@ function numberValue(value: unknown, fallback: number) {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+function normalizeProjectId(projectId?: string | null) {
+  const normalized = (projectId || "").trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  return normalized || "general";
+}
+
 function metadataOf(row: Pick<DbThought, "metadata">): Record<string, unknown> {
   return row.metadata && typeof row.metadata === "object" ? row.metadata : {};
 }
@@ -124,6 +134,7 @@ function normalizeThought(row: DbThought, extra: Record<string, unknown> = {}): 
     content: row.content,
     type,
     source_type: sourceType,
+    project_id: normalizeProjectId(row.project_id || stringMeta(metadata, "project_id")),
     importance: numberValue(row.importance, numberValue(metadata.importance, 50)),
     quality_score: numberValue(row.quality_score, numberValue(metadata.quality_score, 50)),
     sensitivity_tier: sensitivity,
@@ -131,6 +142,7 @@ function normalizeThought(row: DbThought, extra: Record<string, unknown> = {}): 
       ...metadata,
       type,
       source: sourceType,
+      project_id: normalizeProjectId(row.project_id || stringMeta(metadata, "project_id")),
     },
     created_at: row.created_at,
     updated_at: row.updated_at || row.created_at,
@@ -155,6 +167,7 @@ function applyThoughtFilters(query: ReturnType<typeof supabase.from> extends { s
   const type = url.searchParams.get("type");
   const sourceType = url.searchParams.get("source_type");
   const status = url.searchParams.get("status");
+  const projectId = url.searchParams.get("project_id");
   const importanceMin = url.searchParams.get("importance_min");
   const qualityMax = url.searchParams.get("quality_score_max");
 
@@ -162,6 +175,7 @@ function applyThoughtFilters(query: ReturnType<typeof supabase.from> extends { s
   if (excludeRestricted) q = q.neq("sensitivity_tier", "restricted");
   if (type) q = q.eq("type", type);
   if (sourceType) q = q.eq("source_type", sourceType);
+  if (projectId && projectId !== "all") q = q.eq("project_id", normalizeProjectId(projectId));
   if (status) {
     const statuses = status.split(",").map((s) => s.trim()).filter(Boolean);
     if (statuses.length > 1) q = q.in("status", statuses);
@@ -286,6 +300,29 @@ async function listThoughts(url: URL) {
 async function stats(url: URL) {
   const days = intParam(url.searchParams.get("days"), 0, 0, 3650);
   const excludeRestricted = url.searchParams.get("exclude_restricted") !== "false";
+  const projectId = url.searchParams.get("project_id");
+  if (projectId && projectId !== "all") {
+    const listUrl = new URL(url);
+    listUrl.searchParams.delete("page");
+    listUrl.searchParams.set("per_page", "100");
+    const fallback = await listThoughts(listUrl);
+    const types: Record<string, number> = {};
+    const topics: Record<string, number> = {};
+    for (const thought of fallback.data) {
+      types[thought.type] = (types[thought.type] || 0) + 1;
+      for (const topic of Array.isArray(thought.metadata.topics) ? thought.metadata.topics as string[] : []) {
+        topics[topic] = (topics[topic] || 0) + 1;
+      }
+    }
+    return {
+      total_thoughts: fallback.total,
+      window_days: days || "all",
+      project_id: normalizeProjectId(projectId),
+      types,
+      top_topics: Object.entries(topics).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([topic, count]) => ({ topic, count })),
+    };
+  }
+
   const { data, error } = await supabase.rpc("brain_stats_aggregate", {
     p_since_days: days,
     p_exclude_restricted: excludeRestricted,
@@ -324,13 +361,25 @@ async function stats(url: URL) {
 async function semanticSearch(body: z.infer<typeof searchSchema>) {
   const embedding = await getEmbedding(body.query);
   const matchCount = Math.min(100, Math.max(body.limit * body.page * 3, body.limit));
-  const { data, error } = await supabase.rpc("match_thoughts", {
-    query_embedding: embedding,
-    match_threshold: body.threshold,
-    match_count: matchCount,
-    filter: {},
-  });
-  if (error) throw new Error(error.message);
+  const projectId = normalizeProjectId(body.project_id);
+  const run = async (scope: "project" | "global") => {
+    const { data, error } = await supabase.rpc("match_thoughts", {
+      query_embedding: embedding,
+      match_threshold: body.threshold,
+      match_count: matchCount,
+      filter: {},
+      p_project_id: projectId,
+      p_search_scope: scope,
+    });
+    if (error) throw new Error(error.message);
+    return data || [];
+  };
+  let data = body.scope === "global" ? await run("global") : await run("project");
+  let resolvedScope = body.scope === "global" ? "global" : "project";
+  if (body.scope === "project_then_global" && data.length === 0) {
+    data = await run("global");
+    resolvedScope = "global";
+  }
 
   const matches = (data || []) as Array<{ id: string; similarity: number }>;
   const rows = await getStructuredRows(matches.map((match) => match.id));
@@ -349,11 +398,47 @@ async function semanticSearch(body: z.infer<typeof searchSchema>) {
     per_page: body.limit,
     total_pages: Math.max(1, Math.ceil(ordered.length / body.limit)),
     mode: "semantic",
+    scope: resolvedScope,
+    project_id: projectId,
   };
 }
 
 async function textSearch(body: z.infer<typeof searchSchema>) {
   const offset = (body.page - 1) * body.limit;
+  const projectId = normalizeProjectId(body.project_id);
+  if (body.project_id || body.scope !== "global") {
+    let query = supabase.from("thoughts").select(thoughtSelect, { count: "exact" }).ilike("content", `%${body.query}%`);
+    if (body.exclude_restricted) query = query.neq("sensitivity_tier", "restricted");
+    if (body.scope !== "global") query = query.eq("project_id", projectId);
+    let { data: scoped, error: scopedError, count } = await query
+      .order("created_at", { ascending: false })
+      .range(offset, offset + body.limit - 1);
+    let resolvedScope = body.scope === "global" ? "global" : "project";
+
+    if (!scopedError && body.scope === "project_then_global" && (!scoped || scoped.length === 0)) {
+      let globalQuery = supabase.from("thoughts").select(thoughtSelect, { count: "exact" }).ilike("content", `%${body.query}%`);
+      if (body.exclude_restricted) globalQuery = globalQuery.neq("sensitivity_tier", "restricted");
+      const globalResult = await globalQuery.order("created_at", { ascending: false }).range(offset, offset + body.limit - 1);
+      scoped = globalResult.data;
+      scopedError = globalResult.error;
+      count = globalResult.count;
+      resolvedScope = "global";
+    }
+
+    if (scopedError) throw new Error(scopedError.message);
+    return {
+      results: (scoped || []).map((row, index) => normalizeThought(row as DbThought, { rank: offset + index + 1 })),
+      count: (scoped || []).length,
+      total: count || 0,
+      page: body.page,
+      per_page: body.limit,
+      total_pages: Math.max(1, Math.ceil((count || 0) / body.limit)),
+      mode: "text",
+      scope: resolvedScope,
+      project_id: projectId,
+    };
+  }
+
   const { data, error } = await supabase.rpc("search_thoughts_text", {
     p_query: body.query,
     p_limit: body.limit,
@@ -396,6 +481,7 @@ async function textSearch(body: z.infer<typeof searchSchema>) {
 
 async function createThought(body: z.infer<typeof captureSchema>) {
   const content = body.content.trim();
+  const projectId = normalizeProjectId(body.project_id || stringMeta(body.metadata || {}, "project_id"));
   const extracted = body.metadata ? body.metadata : await extractMetadata(content);
   const type = body.type || stringMeta(extracted, "type") || "observation";
   const sourceType = body.source_type || stringMeta(extracted, "source") || "dashboard";
@@ -404,6 +490,7 @@ async function createThought(body: z.infer<typeof captureSchema>) {
     type,
     source: sourceType,
     source_type: sourceType,
+    project_id: projectId,
   };
 
   const [embedding, upsert] = await Promise.all([
@@ -411,6 +498,7 @@ async function createThought(body: z.infer<typeof captureSchema>) {
     supabase.rpc("upsert_thought", {
       p_content: content,
       p_payload: { metadata },
+      p_project_id: projectId,
     }),
   ]);
   if (upsert.error) throw new Error(upsert.error.message);
@@ -427,6 +515,7 @@ async function createThought(body: z.infer<typeof captureSchema>) {
   const update = {
     embedding,
     metadata,
+    project_id: projectId,
     type,
     source_type: sourceType,
     importance: body.importance ?? numberValue(extracted.importance, 50),
@@ -443,6 +532,7 @@ async function createThought(body: z.infer<typeof captureSchema>) {
     thought_id: thoughtId,
     action: "created_or_updated",
     type,
+    project_id: projectId,
     sensitivity_tier: update.sensitivity_tier,
     content_fingerprint: String(upsert.data?.fingerprint || ""),
     message: "Thought captured",

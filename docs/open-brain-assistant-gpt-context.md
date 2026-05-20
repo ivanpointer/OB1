@@ -63,16 +63,18 @@ The core user journey is:
 
 The base Open Brain system has three layers:
 
-1. Storage: Supabase Postgres with pgvector. The primary table is `thoughts`.
+1. Storage: Supabase Postgres with pgvector. The primary tables are `projects` and `thoughts`.
 2. Intelligence: OpenRouter generates embeddings with `openai/text-embedding-3-small` and extracts simple metadata with `openai/gpt-4o-mini`.
 3. Access: a Supabase Edge Function exposes MCP tools to AI clients.
 
 The core MCP server in `server/index.ts` exposes:
 
-- `capture_thought`: write a standalone thought, generate embedding, extract metadata, and store it.
-- `search_thoughts`: semantic search over stored thoughts.
-- `list_thoughts`: browse recent thoughts with optional filters.
-- `thought_stats`: summarize total thoughts, types, top topics, and people.
+- `capture_thought`: write a standalone thought, generate embedding, extract metadata, and store it in a project scope.
+- `search_thoughts`: semantic search over stored thoughts, with project, global, or project-then-global scope.
+- `list_thoughts`: browse recent thoughts with optional filters and project scope.
+- `thought_stats`: summarize total thoughts, types, top topics, people, and projects.
+- `list_projects`, `search_projects`, `upsert_project`: manage first-class project scopes.
+- `move_thought_to_project`, `move_thoughts_to_project`: reorganize reviewed legacy thoughts into project scopes.
 - `search`: ChatGPT-compatible read-only search alias.
 - `fetch`: ChatGPT-compatible read-only fetch-by-id alias.
 

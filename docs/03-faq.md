@@ -38,7 +38,7 @@ As of May 2026, OpenAI's ChatGPT developer-mode docs are in beta and the plan/mo
 
 After updating your deployed MCP server, redeploy it, then refresh or recreate the ChatGPT app so ChatGPT pulls the new tool metadata. Expected behavior:
 
-- Full MCP-capable chats should expose the four core tools, plus ChatGPT compatibility aliases (`search` and `fetch`).
+- Full MCP-capable chats should expose the core tools, including search, list, stats, capture, and project-scoping tools, plus ChatGPT compatibility aliases (`search` and `fetch`).
 - Restricted Pro/read-only sessions may expose only read tools and hide or block `capture_thought`.
 - If a Pro chat exposes none of the tools, switch that chat to a thinking model, start a fresh chat, and make sure the Open Brain app is selected in Developer Mode.
 
