@@ -18,6 +18,8 @@ Existing thoughts are assigned to `general` during migration. Agents can then re
 
 Run [`schema.sql`](./schema.sql) in the Supabase SQL editor.
 
+For a step-by-step upgrade of an existing installation, see [Migrating an Existing Open Brain to Project-Scoped Thoughts](../../docs/project-scoped-thoughts-migration.md).
+
 After deploying the updated MCP server, use this workflow:
 
 1. Call `list_projects` to confirm `general` exists.
